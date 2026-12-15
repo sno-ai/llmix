@@ -684,6 +684,100 @@ async function testCacheSkippedWhenResponseHasToolCalls(): Promise<void> {
   await cache.close();
 }
 
+async function testToolRequestsNeverShareResponses(): Promise<void> {
+  const cache = new TwoTierCache("memory", { maxItems: 8, ttlSeconds: 60 });
+  let calls = 0;
+  let transforms = 0;
+  const pipeline = new CallPipeline(makePipelineConfig(async ctx => {
+    calls++;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return { content: JSON.stringify([ctx.kwargs["tools"] ?? null, ctx.kwargs["tool_choice"] ?? null,
+      ctx.kwargs["parallel_tool_calls"] ?? null]), model: "gpt-4", usage: makeUsage() };
+  }, {
+    responseCache: cache,
+    transformKwargsOverrides: { openai: (ctx, kwargs) => {
+      transforms++;
+      return ctx.messages?.[0] === "hook" ? { ...kwargs, tools: ["hook-tool"] } : kwargs;
+    } },
+  }));
+  pipeline.setKeyPool("openai", new KeyPool(["test-key"]));
+  const config = makeConfig({ caching: { strategy: "memory" } });
+  const messages = ["same"];
+  const plain = await pipeline.call({ config, messages });
+  const [first, second] = await Promise.all([
+    pipeline.call({ config, messages, tools: ["a"], toolChoice: "required", parallelToolCalls: false, singleflightKey: "same" }),
+    pipeline.call({ config, messages, tools: ["b"], singleflightKey: "same" }),
+  ]);
+  assertEqual(first.content, '[["a"],"required",false]', "tool options reach dispatch");
+  assertEqual(second.content, '[["b"],null,null]', "explicit singleflight key cannot merge distinct tools");
+  assertEqual(plain.content, "[null,null,null]", "plain request remains distinct");
+  const repeat = await pipeline.call({ config, messages, tools: ["a"], toolChoice: "required", parallelToolCalls: false });
+  assertEqual(repeat.cacheHit, undefined, "tool request does not read or write cache");
+  const cached = await pipeline.call({ config, messages });
+  assertEqual(cached.content, plain.content, "tool result does not contaminate plain cache");
+  assertEqual(calls, 4, "plain cache hit, three independent tool dispatches");
+  const hook = await pipeline.call({ config, messages: ["hook"] });
+  const hookAgain = await pipeline.call({ config, messages: ["hook"] });
+  assertEqual(hook.content, '[["hook-tool"],null,null]', "hook-injected tools reach dispatch");
+  assertEqual(hookAgain.cacheHit, undefined, "hook-injected tools bypass cache");
+  assertEqual(calls, 6, "hook-injected calls both dispatch");
+  assertEqual(transforms, 7, "one transform per logical call including cache hits");
+  await pipeline.close();
+}
+
+async function testDispatchBoundaryAndNativeIdentity(): Promise<void> {
+  const native = { lookup: { inputSchema: { type: "object" }, execute: () => "ok" } };
+  let effects = 0;
+  const pipe = new CallPipeline(makePipelineConfig(async (ctx) => {
+    effects++;
+    assertEqual(ctx.kwargs["tools"], native, "native map identity survives pipeline");
+    assertEqual(ctx.kwargs["temperature"], 0.2, "mutable transform still shapes ordinary kwargs");
+    throw new TypeError("after effect");
+  }, { maxRetries: 2, transformKwargsOverrides: { openai: (ctx, kwargs) => {
+    kwargs["temperature"] = 0.2;
+    assertEqual(kwargs["tools"], native, "native map identity survives transform");
+    ctx.messages?.push("transform annotation");
+    return kwargs;
+  } } }));
+  pipe.setKeyPool("openai", new KeyPool(["test-key"]));
+  const messages: unknown[] = [];
+  const result = await pipe.call({ config: makeConfig(), messages, tools: native });
+  assertEqual(effects, 1, "post-dispatch TypeError not replayed");
+  assert(result.error?.includes("outcome may be unknown") === true, "post-dispatch TypeError reports ambiguity");
+  assertEqual(messages.length, 0, "transform does not mutate caller message array");
+  await pipe.close();
+  const pre = new CallPipeline(makePipelineConfig(async () => { throw new Error("must not dispatch"); }));
+  const rejected = await pre.call({ config: makeConfig(), messages: [], tools: native });
+  assert(rejected.success === false && !rejected.error?.includes("outcome may be unknown"), "pre-dispatch failure not reported as executed");
+  await pre.close();
+}
+
+async function testToolReplayAndPolicy(): Promise<void> {
+  let effects = 0;
+  const pipeline = new CallPipeline(makePipelineConfig(async () => {
+    effects++;
+    throw Object.assign(new Error("lost response"), { statusCode: 503 });
+  }, { maxRetries: 2 }));
+  pipeline.setKeyPool("openai", new KeyPool(["test-key"]));
+  const result = await pipeline.call({ config: makeConfig(), messages: [], tools: { write: {} } });
+  assertEqual(effects, 1, "ambiguous tool outcome never replays");
+  assertEqual(result.success, false, "ambiguous tool outcome not success");
+  assert(result.error?.includes("outcome may be unknown") === true, "ambiguous outcome surfaced");
+  await pipeline.close();
+  const blocked = new CallPipeline(makePipelineConfig(async () => {
+    effects++;
+    return { content: "unexpected", model: "gpt-4", usage: makeUsage() };
+  }, { transformKwargsOverrides: { openai: (_ctx, kwargs) => {
+    const { tool_choice: _removed, ...rest } = kwargs;
+    return rest;
+  } } }));
+  blocked.setKeyPool("openai", new KeyPool(["test-key"]));
+  const rejected = await blocked.call({ config: makeConfig(), messages: [], toolChoice: "none" });
+  assertEqual(rejected.success, false, "transform cannot strip explicit policy");
+  assertEqual(effects, 1, "policy rejection before dispatch");
+  await blocked.close();
+}
+
 // =========================================================================
 // Runner
 // =========================================================================
@@ -708,6 +802,9 @@ async function main(): Promise<void> {
   await testCacheKeyIncludesEffectiveBaseUrl();
   await testSingleflightFallbackKeyIncludesBaseUrl();
   await testCacheSkippedWhenResponseHasToolCalls();
+  await testToolRequestsNeverShareResponses();
+  await testToolReplayAndPolicy();
+  await testDispatchBoundaryAndNativeIdentity();
 
   console.log(`\n${passed} passed, ${failed} failed, ${passed + failed} total`);
   if (failed > 0) {

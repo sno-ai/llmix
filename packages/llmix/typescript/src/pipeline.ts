@@ -10,6 +10,8 @@
  * This module is pure orchestration — no AI SDK dependency.
  */
 
+import { isDeepStrictEqual } from "node:util";
+import { isToolScoped } from "./tool-options.js";
 import { type StripThinkingResult, stripThinking } from "./thinking.js";
 import { type TransformKwargsCallback, applyTransformKwargs, PROVIDER_KWARGS_REGISTRY } from "./provider-kwargs.js";
 import { AdaptiveSemaphore, parseOpenAIRatelimitHeaders } from "./adaptive-semaphore.js";
@@ -50,6 +52,11 @@ export interface ProviderResult {
   usage: LLMUsage;
   headers?: Record<string, string | undefined>;
   toolCalls?: unknown[] | undefined;
+  /** SDK continuation artifacts for supported MCP requests; not execution authority. */
+  responseMessages?: unknown[] | undefined;
+  toolResults?: unknown[] | undefined;
+  finishReason?: string | undefined;
+  pendingApprovalIds?: string[] | undefined;
 }
 
 /** Context passed into the provider dispatch callback. */
@@ -69,6 +76,12 @@ export type ProviderDispatchFn = (ctx: DispatchContext) => Promise<ProviderResul
 export interface CallInput {
   config: LLMConfig;
   messages: unknown[];
+  /** Provider tool definitions (native SDK map or provider wire format). */
+  tools?: unknown;
+  toolChoice?: unknown;
+  parallelToolCalls?: boolean;
+  /** Opt in for effects hidden inside a trusted custom dispatcher or transform. */
+  toolScoped?: boolean;
   singleflightKey?: string;
 }
 
@@ -83,6 +96,11 @@ export interface CallResponse {
   thinkingContent?: string | undefined;
   cacheHit?: CacheHitTier | undefined;
   toolCalls?: unknown[] | undefined;
+  /** SDK continuation artifacts for supported MCP requests; not execution authority. */
+  responseMessages?: unknown[] | undefined;
+  toolResults?: unknown[] | undefined;
+  finishReason?: string | undefined;
+  pendingApprovalIds?: string[] | undefined;
 }
 
 /** Configuration for the call pipeline. */
@@ -186,11 +204,36 @@ export class CallPipeline {
     return this.fileLockPromise;
   }
 
+  // Copy policy-bearing plain data without serializing executable SDK schemas/functions.
+  // Opaque SDK objects remain trusted caller-owned references (not a security sandbox).
+  private copyPolicy<T>(value: T, freeze = false, seen = new WeakMap<object, unknown>()): T {
+    if (value === null || typeof value !== "object") return value;
+    const proto = Object.getPrototypeOf(value);
+    if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) return value;
+    if (seen.has(value)) return seen.get(value) as T;
+    const copy = Array.isArray(value) ? [] : Object.create(proto);
+    seen.set(value, copy);
+    if (Array.isArray(value)) copy.length = value.length;
+    for (const key of Reflect.ownKeys(value)) {
+      if (Array.isArray(value) && key === "length") continue;
+      const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
+      if (!("value" in descriptor)) throw new TypeError("Accessor in plain request policy");
+      Object.defineProperty(copy, key, { value: this.copyPolicy(descriptor.value, freeze, seen),
+        enumerable: descriptor.enumerable === true, writable: true, configurable: true });
+    }
+    return (freeze ? Object.freeze(copy) : copy) as T;
+  }
+
+  private copyKwargs(kwargs: Record<string, unknown>): Record<string, unknown> {
+    const copy: Record<string, unknown> = this.copyPolicy({ ...kwargs, tools: undefined });
+    if (Object.hasOwn(kwargs, "tools")) copy["tools"] = Array.isArray(kwargs["tools"]) ? this.copyPolicy(kwargs["tools"], true) : kwargs["tools"];
+    else delete copy["tools"];
+    return copy;
+  }
+
   /** Build provider kwargs before dispatch and derive the effective base URL. */
-  private buildRequestKwargs(
-    config: LLMConfig,
-    messages: unknown[],
-  ): Record<string, unknown> {
+  private buildRequestKwargs(input: CallInput): Record<string, unknown> {
+    const { config, messages, tools, toolChoice, parallelToolCalls } = input;
     const provider = config.provider;
     let kwargs: Record<string, unknown> = {
       temperature: config.common?.temperature,
@@ -202,8 +245,22 @@ export class CallPipeline {
       stop: config.common?.stopSequences,
       seed: config.common?.seed,
       response_format: (config as unknown as Record<string, unknown>)["responseFormat"],
+      ...(tools !== undefined ? { tools } : {}),
+      ...(toolChoice !== undefined ? { tool_choice: this.copyPolicy(toolChoice, true) } : {}),
+      ...(parallelToolCalls !== undefined ? { parallel_tool_calls: parallelToolCalls } : {}),
     };
-    const transformFn = this.transformKwargs[provider];
+    const explicit = ["tools", "tool_choice", "parallel_tool_calls"]
+      .filter(key => kwargs[key] !== undefined).map(key => [key, kwargs[key]] as const);
+    const callback = this.transformKwargs[provider];
+    const transformFn: typeof callback = callback && ((ctx, request) => {
+      const transformed = callback(ctx, request);
+      for (const [key, expected] of explicit) {
+        const nativeMap = key === "tools" && !Array.isArray(expected);
+        if (nativeMap ? transformed[key] !== expected : !isDeepStrictEqual(transformed[key], expected))
+          throw new TypeError(`Transform changed explicit ${key}`);
+      }
+      return transformed;
+    });
     if (!transformFn) {
       return kwargs;
     }
@@ -228,9 +285,8 @@ export class CallPipeline {
   /** Resolve the final base URL shape used by provider dispatch. */
   private resolveEffectiveBaseUrl(
     config: LLMConfig,
-    messages: unknown[],
+    kwargs: Record<string, unknown>,
   ): string {
-    const kwargs = this.buildRequestKwargs(config, messages);
     const baseUrl = kwargs["baseUrl"];
     if (typeof baseUrl === "string" && baseUrl.trim()) {
       return baseUrl;
@@ -242,22 +298,33 @@ export class CallPipeline {
    * Execute the 19-step call flow.
    */
   async call(input: CallInput): Promise<CallResponse> {
-    const { config, messages } = input;
+    const { config } = input;
     const provider = config.provider;
     const model = config.model;
 
+    let toolDispatchStarted = false;
     try {
-      const effectiveBaseUrl = this.resolveEffectiveBaseUrl(config, messages);
-
+      const request: CallInput = this.copyPolicy({ ...input, tools: undefined });
+      request.tools = Array.isArray(input.tools) ? this.copyPolicy(input.tools, true) : input.tools;
+      const { config, messages } = request;
       // Step 1: Kill Switch
       await this.killSwitch.checkAsync();
+
+      // Resolve once: cache eligibility and all dispatch attempts see the same request.
+      const kwargs = this.copyKwargs(this.buildRequestKwargs(request));
+      if (request.toolScoped === true) kwargs["llmixToolScoped"] = true;
+      const effectiveBaseUrl = this.resolveEffectiveBaseUrl(config, kwargs);
+      // Tools may execute side effects or contain functions/credentials that cannot
+      // safely be serialized as cache identity. Never cache or coalesce such calls,
+      // including tools injected by transforms and caller-supplied singleflight keys.
+      const toolScoped = isToolScoped(kwargs, request.config.providerOptions, messages);
 
       // Step 2: Config — already resolved by caller (input.config)
 
       // Steps 3-4: Cache lookup (L1/L2)
       const cachingStrategy = config.caching?.strategy ?? "disabled";
       let cacheKey: string | undefined;
-      if (this.responseCache && !shouldSkipCache(cachingStrategy)) {
+      if (!toolScoped && this.responseCache && !shouldSkipCache(cachingStrategy)) {
         cacheKey = generateCacheKey({
           provider,
           model,
@@ -295,7 +362,7 @@ export class CallPipeline {
       // Step 6: Singleflight deduplication
       // Default key includes all request-shaping params to prevent cross-config
       // result sharing (same identity as cache key).
-      const sfKey = input.singleflightKey ?? (cacheKey || Singleflight.makeKey(
+      const sfKey = toolScoped ? undefined : request.singleflightKey ?? (cacheKey || Singleflight.makeKey(
         JSON.stringify({
           provider,
           model,
@@ -315,7 +382,7 @@ export class CallPipeline {
         }, sortReplacer),
       ));
 
-      const result = await this.singleflight.do(sfKey, async () => {
+      const execute = async () => {
         const currentState = cb.state;
         let probeAdmitted = false;
 
@@ -323,10 +390,12 @@ export class CallPipeline {
           cb.check();
           probeAdmitted = currentState === CircuitState.HALF_OPEN;
 
-          const providerResult = await this.retryPolicy.execute(
-            () => this.executeRetryBody(config, messages),
-            (err) => this.isRetryableError(err),
-          );
+          const dispatchOnce = () => this.executeRetryBody(request.config, request.messages, kwargs, () => {
+            if (toolScoped) toolDispatchStarted = true;
+          });
+          // No replay for potentially side-effectful calls. Track entry into dispatch
+          // independently of exception class; a dispatcher can execute before throwing.
+          const providerResult = toolScoped ? await dispatchOnce() : await this.retryPolicy.execute(dispatchOnce, (err) => this.isRetryableError(err));
 
           // HALF_OPEN recovery decisions are based on the final probe outcome,
           // not intermediate retry attempts within a single admitted execution.
@@ -347,7 +416,8 @@ export class CallPipeline {
           }
           throw err;
         }
-      });
+      };
+      const result = sfKey === undefined ? await execute() : await this.singleflight.do(sfKey, execute);
 
       // Step 17: Thinking stripping
       const { content, thinkingContent } = this.applyThinkingStrip(
@@ -374,9 +444,16 @@ export class CallPipeline {
         success: true,
         thinkingContent: thinkingContent ?? undefined,
         toolCalls: result.toolCalls,
+        ...(result.responseMessages !== undefined ? { responseMessages: result.responseMessages } : {}),
+        ...(result.toolResults !== undefined ? { toolResults: result.toolResults } : {}),
+        ...(result.finishReason !== undefined ? { finishReason: result.finishReason } : {}),
+        ...(result.pendingApprovalIds !== undefined ? { pendingApprovalIds: result.pendingApprovalIds } : {}),
       };
     } catch (err: unknown) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
+      const detail = err instanceof Error ? err.message : String(err);
+      const errorMessage = toolDispatchStarted
+        ? `Tool request failed; execution outcome may be unknown; reconcile before resubmitting: ${detail}`
+        : detail;
       return {
         content: "",
         model,
@@ -392,6 +469,8 @@ export class CallPipeline {
   private async executeRetryBody(
     config: LLMConfig,
     messages: unknown[],
+    kwargs: Record<string, unknown>,
+    onDispatchStart: () => void,
   ): Promise<ProviderResult> {
     const provider = config.provider;
     const semaphore = this.getSemaphore(provider);
@@ -404,7 +483,6 @@ export class CallPipeline {
       // Step 7: Cross-process lock acquire (protects state reads only)
       await lock.acquire();
 
-      let kwargs: Record<string, unknown>;
       const pool = this.keyPools.get(provider);
 
       try {
@@ -416,22 +494,22 @@ export class CallPipeline {
         }
         apiKey = pool.select();
 
-        // Step 10: Provider kwargs transform
-        kwargs = this.buildRequestKwargs(config, messages);
       } finally {
         // Release cross-process lock before network call
         await lock.release();
       }
 
       // Step 11: Provider dispatch (outside lock scope)
-      const result = await this.dispatch({
+      const context = {
         provider,
         model: config.model,
         apiKey: apiKey!,
-        messages,
-        kwargs,
-        config,
-      });
+        messages: this.copyPolicy(messages),
+        kwargs: this.copyKwargs(kwargs),
+        config: this.copyPolicy(config),
+      };
+      onDispatchStart();
+      const result = await this.dispatch(context);
 
       // Step 12: AIMD feedback (success path)
       if (result.headers) {
