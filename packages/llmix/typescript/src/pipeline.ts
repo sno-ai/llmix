@@ -52,6 +52,11 @@ export interface ProviderResult {
   usage: LLMUsage;
   headers?: Record<string, string | undefined>;
   toolCalls?: unknown[] | undefined;
+  /** SDK continuation artifacts for supported MCP requests; not execution authority. */
+  responseMessages?: unknown[] | undefined;
+  toolResults?: unknown[] | undefined;
+  finishReason?: string | undefined;
+  pendingApprovalIds?: string[] | undefined;
 }
 
 /** Context passed into the provider dispatch callback. */
@@ -91,6 +96,11 @@ export interface CallResponse {
   thinkingContent?: string | undefined;
   cacheHit?: CacheHitTier | undefined;
   toolCalls?: unknown[] | undefined;
+  /** SDK continuation artifacts for supported MCP requests; not execution authority. */
+  responseMessages?: unknown[] | undefined;
+  toolResults?: unknown[] | undefined;
+  finishReason?: string | undefined;
+  pendingApprovalIds?: string[] | undefined;
 }
 
 /** Configuration for the call pipeline. */
@@ -434,6 +444,10 @@ export class CallPipeline {
         success: true,
         thinkingContent: thinkingContent ?? undefined,
         toolCalls: result.toolCalls,
+        ...(result.responseMessages !== undefined ? { responseMessages: result.responseMessages } : {}),
+        ...(result.toolResults !== undefined ? { toolResults: result.toolResults } : {}),
+        ...(result.finishReason !== undefined ? { finishReason: result.finishReason } : {}),
+        ...(result.pendingApprovalIds !== undefined ? { pendingApprovalIds: result.pendingApprovalIds } : {}),
       };
     } catch (err: unknown) {
       const detail = err instanceof Error ? err.message : String(err);

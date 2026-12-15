@@ -15,7 +15,7 @@ import {
   getTogetherApiKey,
 } from "./env.js";
 import { lazyImport } from "./lazy-import.js";
-import { resolveTools, resolveToolChoice, resolveParallelOptions, isToolScoped, validatePolicyChannels, validateOpenRouterPolicy, containsToolPolicy, type NativeFactories } from "./tool-options.js";
+import { resolveTools, resolveToolChoice, resolveParallelOptions, isToolScoped, validatePolicyChannels, validateOpenRouterPolicy, containsToolPolicy, pendingApprovalIds, validateApprovalHistory, type NativeFactories } from "./tool-options.js";
 import type { DispatchContext, ProviderDispatchFn, ProviderResult } from "./pipeline.js";
 import type { LLMConfig, LLMUsage, ProviderOptions as LLMixProviderOptions } from "./types.js";
 
@@ -760,6 +760,10 @@ async function generateWithModel(
           : undefined;
   validatePolicyChannels(ctx.kwargs);
   const tools = resolveTools(ctx.kwargs["tools"], schema => jsonSchema(schema as never), nativeFactories);
+  if (ctx.provider === "openai" && Array.isArray(ctx.kwargs["tools"]) &&
+      ctx.kwargs["tools"].some(tool => isRecord(tool) && tool["type"] === "mcp")) {
+    validateApprovalHistory(ctx.messages);
+  }
   const toolChoice = resolveToolChoice(ctx.kwargs["tool_choice"], tools);
   if (toolChoice !== undefined && providerOptions?.['openai']?.['allowedTools'] !== undefined) {
     throw new TypeError("tool_choice conflicts with OpenAI allowedTools provider option");
@@ -792,12 +796,21 @@ async function generateWithModel(
     ...(toolChoice !== undefined ? { toolChoice } : {}),
     ...(effectiveProviderOptions ? { providerOptions: effectiveProviderOptions } : {}),
   });
-  return normalizeResult(
+  const normalized = normalizeResult(
     result.text,
     result.finalStep.response.modelId ?? ctx.model,
     result.finalStep.usage,
     result.finalStep.toolCalls as unknown[] | undefined,
   );
+  if (ctx.provider === "openai" && Array.isArray(ctx.kwargs["tools"]) &&
+      ctx.kwargs["tools"].some(tool => isRecord(tool) && tool["type"] === "mcp")) {
+    // The SDK owns approval IDs, tool-call IDs and any signature. Preserve the messages
+    // without reconstructing them or generating an approval on the caller's behalf.
+    return { ...normalized, responseMessages: result.responseMessages,
+      toolResults: result.toolResults as unknown[], finishReason: result.finishReason,
+      pendingApprovalIds: pendingApprovalIds(result.responseMessages) };
+  }
+  return normalized;
 }
 
 export function openaiDispatch(): ProviderDispatchFn {
@@ -814,6 +827,7 @@ export function openaiDispatch(): ProviderDispatchFn {
       web_search: opts => openai.tools.webSearch(opts as never),
       file_search: opts => openai.tools.fileSearch(opts as never),
       code_interpreter: opts => openai.tools.codeInterpreter(opts as never),
+      mcp: opts => openai.tools.mcp(opts as never),
     });
   };
 }

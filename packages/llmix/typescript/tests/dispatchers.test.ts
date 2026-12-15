@@ -229,9 +229,9 @@ assertEq(capturedOptions, undefined, "unsupported built-in never reaches generat
 
 capturedOptions = undefined;
 let rejectedMcp = false;
-try { await dispatch({ ...toolContext, kwargs: { tools: [{ type: "mcp", server_label: "s", server_url: "https://example.invalid", require_approval: "always" }] } }); }
+try { await dispatch({ ...toolContext, kwargs: { tools: [{ type: "mcp", server_label: "s", server_url: "https://example.invalid", require_approval: "never" }] } }); }
 catch (error) { rejectedMcp = error instanceof TypeError; }
-assertEq(rejectedMcp, true, "unqualified MCP approval round-trip is blocked");
+assertEq(rejectedMcp, true, "MCP without mandatory per-call approval is blocked");
 assertEq(capturedOptions, undefined, "MCP never reaches generation");
 
 await anthropicDispatch()({ ...toolContext, provider: "anthropic", model: "claude-test",

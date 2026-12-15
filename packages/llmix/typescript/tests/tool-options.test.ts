@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { resolveTools, resolveToolChoice, resolveParallelOptions, isToolScoped, validateOpenRouterPolicy, validatePolicyChannels, type NativeFactories } from "../src/tool-options.js";
+import { resolveTools, resolveToolChoice, resolveParallelOptions, isToolScoped, validateOpenRouterPolicy, validatePolicyChannels, pendingApprovalIds, validateApprovalHistory, type NativeFactories } from "../src/tool-options.js";
 
 const schema = (value: Record<string, unknown>) => ({ jsonSchema: value });
 const calls: [string, Record<string, unknown>][] = [];
@@ -41,12 +41,13 @@ assert.deepEqual(resolveParallelOptions("anthropic", true, original), { ...origi
 assert.deepEqual(resolveParallelOptions("anthropic", false), { anthropic: { disableParallelToolUse: true } });
 assert.equal(resolveParallelOptions("gemini", undefined, original), original);
 assert.throws(() => resolveParallelOptions("gemini", false), /not supported/);
-assert.throws(() => resolveParallelOptions("sno-gpu", true), /not supported/);
+assert.deepEqual(resolveParallelOptions("sno-gpu", true), {openai:{parallelToolCalls:true}});
+assert.deepEqual(resolveParallelOptions("sno-gpu", false), {openai:{parallelToolCalls:false}});
 assert.throws(() => resolveParallelOptions("openai", "false"), /must be boolean/);
 const beforeReject = calls.length;
 for (const bad of [
   { type: "mcp", server_label: "s", server_url: "https://example.invalid", allowed_tools: 42, headers: "bad", require_approval: "never" },
-  { type: "mcp", server_label: "s", server_url: "https://example.invalid", require_approval: "always" },
+  { type: "mcp", server_label: "s", server_url: "https://example.invalid", require_approval: "never" },
   { type: "web_search", external_web_access: "false" },
   { type: "web_search", user_location: { type: "approximate", unknown_policy: true } },
   { type: "web_search", filters: { allowed_domains: 42 } },
@@ -104,3 +105,29 @@ console.log("PASS: CL10b unsupported memory limit rejected before factory");
 console.log("PASS: CL08 validation and shared scope");
 
 console.log("PASS: tool adapter assertions (mock factories; no SDK or network)");
+
+const mcp = {type:"mcp", server_label:"fixture", server_url:"https://fixture.invalid/mcp", allowed_tools:["lookup"]};
+const start = calls.length;
+resolveTools([mcp],schema,factories);
+assert.deepEqual(calls[start], ["mcp",{serverLabel:"fixture",serverUrl:"https://fixture.invalid/mcp",allowedTools:["lookup"],requireApproval:"always"}]);
+resolveTools([{type:"mcp",server_label:"fixture",connector_id:"connector_fixture",allowed_tools:{read_only:true,tool_names:["lookup"]},headers:{"X-Test":"fixture"},require_approval:"always"}],schema,factories);
+assert.deepEqual(calls[start+1], ["mcp",{serverLabel:"fixture",connectorId:"connector_fixture",allowedTools:{readOnly:true,toolNames:["lookup"]},headers:{"X-Test":"fixture"},requireApproval:"always"}]);
+const badCount = calls.length;
+for (const bad of [
+ {...mcp,require_approval:"never"},{...mcp,require_approval:{never:{tool_names:["lookup"]}}},
+ {...mcp,server_url:"http://fixture.invalid"},{...mcp,connector_id:"both"},{...mcp,server_label:""},
+ {...mcp,headers:{x:42}},{...mcp,allowed_tools:{read_only:"true"}},{...mcp,allowed_tools:{}},
+]) assert.throws(()=>resolveTools([bad],schema,factories),TypeError);
+assert.equal(calls.length,badCount);
+assert.throws(()=>resolveTools([mcp,mcp],schema,factories),/Duplicate/);
+const approval={role:"assistant",content:[{type:"tool-call",toolCallId:"call-1",toolName:"mcp.lookup",input:{},providerExecuted:true},{type:"tool-approval-request",approvalId:"approval-1",toolCallId:"call-1"}]};
+const decision=(approved:boolean,id="approval-1")=>({role:"tool",content:[{type:"tool-approval-response",approvalId:id,approved}]});
+assert.deepEqual(pendingApprovalIds([approval]),["approval-1"]);
+for(const choice of [true,false]) { assert.doesNotThrow(()=>validateApprovalHistory([approval,decision(choice)])); assert.deepEqual(pendingApprovalIds([approval,decision(choice)]),[]); }
+assert.throws(()=>validateApprovalHistory([approval]),/explicit decisions/);
+assert.throws(()=>validateApprovalHistory([approval,decision(true,"wrong")]),/match one pending/);
+assert.throws(()=>validateApprovalHistory([approval,decision(false),decision(true)]),/match one pending/);
+assert.throws(()=>validateApprovalHistory([decision(true)]),/match one pending/);
+assert.throws(()=>validateApprovalHistory([{role:"assistant",content:[approval.content[1]]},decision(true)]),/identify one/);
+assert.throws(()=>validateApprovalHistory([{role:"assistant",content:[approval.content[0],{...approval.content[1],isAutomatic:true}]},decision(true)]),/Automatic tool approval/);
+console.log("PASS: CL12 MCP options and approval-history negative controls");

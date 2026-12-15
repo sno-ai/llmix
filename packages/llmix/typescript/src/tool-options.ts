@@ -78,7 +78,35 @@ function nativeOptions(type: string, raw: RecordValue): RecordValue {
       }
       return opts;
     }
-    case "mcp": throw new TypeError("Unsupported mcp: approval round-trip is not qualified");
+    case "mcp": {
+      const opts = rename(raw, { server_label: "serverLabel", server_url: "serverUrl",
+        connector_id: "connectorId", server_description: "serverDescription", allowed_tools: "allowedTools",
+        authorization: "authorization", headers: "headers", require_approval: "requireApproval" }, type);
+      if (!nonempty(opts['serverLabel'])) throw new TypeError("mcp requires server_label");
+      optionalString(opts['serverUrl'], "server_url"); optionalString(opts['connectorId'], "connector_id");
+      if ((opts['serverUrl'] === undefined) === (opts['connectorId'] === undefined)) throw new TypeError("mcp requires exactly one server_url or connector_id");
+      if (typeof opts['serverUrl'] === "string") {
+        let url: URL;
+        try { url = new URL(opts['serverUrl']); } catch { throw new TypeError("Invalid mcp server_url"); }
+        if (url.protocol !== "https:" || url.username || url.password || url.hash) throw new TypeError("mcp server_url must be HTTPS without embedded credentials or fragment");
+      }
+      // This first approval-capable path never enables unattended remote execution.
+      // Explicit weaker policies are rejected rather than silently changed.
+      if (opts['requireApproval'] !== undefined && opts['requireApproval'] !== "always") throw new TypeError("Unsupported mcp approval policy: require_approval must be always");
+      opts['requireApproval'] = "always";
+      optionalString(opts['authorization'], "authorization"); optionalString(opts['serverDescription'], "server_description");
+      if (opts['headers'] !== undefined) {
+        const headers = object(opts['headers'], "mcp headers");
+        if (Object.entries(headers).some(([key,value]) => !nonempty(key) || typeof value !== "string")) throw new TypeError("mcp headers must be strings");
+      }
+      if (opts['allowedTools'] !== undefined && !strings(opts['allowedTools'])) {
+        const filters = rename(object(opts['allowedTools'], "allowed_tools"), { read_only: "readOnly", tool_names: "toolNames" }, "mcp allowed_tools");
+        optionalBool(filters['readOnly'], "read_only"); optionalStrings(filters['toolNames'], "tool_names");
+        if (!Object.keys(filters).length) throw new TypeError("mcp allowed_tools filter must not be empty");
+        opts['allowedTools'] = filters;
+      }
+      return opts;
+    }
     default: throw new TypeError(`Unsupported built-in tool: ${type}`);
   }
 }
@@ -155,9 +183,9 @@ export function resolveToolChoice(raw: unknown, tools?: ToolSet): Choice | undef
 export function resolveParallelOptions(provider: string, raw: unknown, options?: ProviderOptions): ProviderOptions | undefined {
   if (raw === undefined) return options;
   if (typeof raw !== "boolean") throw new TypeError("parallel_tool_calls must be boolean");
-  if (provider === "openai" && options?.['openai']?.['parallelToolCalls'] !== undefined && options['openai']['parallelToolCalls'] !== raw) throw new TypeError("Conflicting parallel_tool_calls policy");
+  if ((provider === "openai" || provider === "sno-gpu") && options?.['openai']?.['parallelToolCalls'] !== undefined && options['openai']['parallelToolCalls'] !== raw) throw new TypeError("Conflicting parallel_tool_calls policy");
   if (provider === "anthropic" && options?.['anthropic']?.['disableParallelToolUse'] !== undefined && options['anthropic']['disableParallelToolUse'] !== !raw) throw new TypeError("Conflicting parallel_tool_calls policy");
-  if (provider === "openai") return { ...options, openai: { ...options?.['openai'], parallelToolCalls: raw } };
+  if (provider === "openai" || provider === "sno-gpu") return { ...options, openai: { ...options?.['openai'], parallelToolCalls: raw } };
   if (provider === "anthropic") return { ...options, anthropic: { ...options?.['anthropic'], disableParallelToolUse: !raw } };
   // Do not guess whether compatible endpoints honor the setting.
   throw new TypeError(`parallel_tool_calls is not supported on the AI SDK path for ${provider}`);
@@ -201,4 +229,42 @@ export function validateOpenRouterPolicy(kwargs: RecordValue): unknown {
   const tools = resolveTools(raw, schema => schema);
   const choice = resolveToolChoice(kwargs['tool_choice'], tools);
   return typeof choice === "object" ? { type: "function", function: { name: choice.toolName } } : choice;
+}
+
+/** Structural checks on caller-owned SDK message history; not authentication or durable replay protection. */
+export function validateApprovalHistory(messages: unknown[]): void {
+  const pending = new Set<string>();
+  const seen = new Set<string>();
+  for (const message of messages) {
+    if (!record(message) || !Array.isArray(message['content'])) continue;
+    for (const part of message['content']) {
+      if (!record(part)) continue;
+      if (part['type'] === "tool-approval-request") {
+        const id = part['approvalId'];
+        if (message['role'] !== "assistant" || !nonempty(id) || !nonempty(part['toolCallId']) || seen.has(id)) throw new TypeError("Invalid or duplicate tool approval request");
+        const associated = message['content'].filter(candidate => record(candidate) && candidate['type'] === "tool-call" && candidate['toolCallId'] === part['toolCallId'] && candidate['providerExecuted'] === true && typeof candidate['toolName'] === "string" && candidate['toolName'].startsWith("mcp."));
+        if (associated.length !== 1) throw new TypeError("MCP approval request must identify one provider-executed MCP call");
+        if (part['isAutomatic'] === true) throw new TypeError("Automatic tool approval not supported");
+        seen.add(id); pending.add(id);
+      } else if (part['type'] === "tool-approval-response") {
+        const id = part['approvalId'];
+        if (message['role'] !== "tool" || !nonempty(id) || typeof part['approved'] !== "boolean" || !pending.delete(id)) throw new TypeError("Tool approval response must match one pending request");
+      }
+    }
+  }
+  // When the caller resumes, all pending requests must be decided explicitly.
+  // Initial calls and completed histories have no outstanding requests.
+  if (pending.size) throw new TypeError("Pending tool approvals require explicit decisions before resuming");
+}
+export function pendingApprovalIds(messages: unknown[]): string[] {
+  const pending = new Set<string>();
+  for (const message of messages) {
+    if (!record(message) || !Array.isArray(message['content'])) continue;
+    for (const part of message['content']) {
+      if (!record(part) || !nonempty(part['approvalId'])) continue;
+      if (part['type'] === "tool-approval-request") pending.add(part['approvalId']);
+      else if (part['type'] === "tool-approval-response") pending.delete(part['approvalId']);
+    }
+  }
+  return [...pending];
 }
