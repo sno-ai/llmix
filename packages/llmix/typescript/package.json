@@ -46,7 +46,7 @@
     "dev": "bun run tsc --watch",
     "check": "bunx tsc -p tsconfig.check.json",
     "clean": "rm -rf dist",
-    "test": "bun test",
+    "test": "bun run scripts/test-isolated.mjs",
     "prepublishOnly": "bun run clean && bun run build"
   },
   "dependencies": {
