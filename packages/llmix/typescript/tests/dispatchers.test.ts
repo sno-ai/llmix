@@ -54,6 +54,7 @@ function requireCapturedOptions(): Record<string, unknown> {
 }
 
 mock.module("ai", () => ({
+  jsonSchema: (value: unknown) => ({ jsonSchema: value }),
   Output: {
     text: () => ({ kind: "text" }),
     json: () => ({ kind: "json" }),
@@ -84,7 +85,8 @@ mock.module("@ai-sdk/openai", () => ({
       & ((modelId: string) => { provider: string; modelId: string })
       & { chat: (modelId: string) => { provider: string; modelId: string } };
     provider.chat = (modelId: string) => ({ provider: "openai-chat", modelId });
-    return provider;
+    return Object.assign(provider, { tools: Object.fromEntries(["webSearch", "fileSearch", "codeInterpreter", "mcp"]
+      .map(name => [name, (options: unknown) => ({ providerTool: name, options })])) });
   },
 }));
 
@@ -201,6 +203,44 @@ assertEq(
   "openai dispatch does not send Helicone headers by default",
 );
 
+const toolContext = {
+  provider: "openai" as const, model: "gpt-4o-mini", apiKey: "runtime-key",
+  messages: [{ role: "user", content: "Use the requested tool." }],
+  config: { provider: "openai" as const, model: "gpt-4o-mini" },
+};
+await dispatch({ ...toolContext, kwargs: {
+  tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object" } } },
+    { type: "web_search", external_web_access: false }],
+  tool_choice: { type: "function", function: { name: "lookup" } }, parallel_tool_calls: false,
+} });
+assertEq(requireCapturedOptions()["maxRetries"], 0, "tool calls disable SDK retries");
+assertDeepEq(requireCapturedOptions()["toolChoice"], { type: "tool", toolName: "lookup" }, "forced function tool reaches generateText");
+assertDeepEq(requireCapturedOptions()["providerOptions"], { openai: { parallelToolCalls: false } }, "OpenAI parallel choice reaches provider");
+assertDeepEq(requireCapturedOptions()["tools"], {
+  lookup: { inputSchema: { jsonSchema: { type: "object" } } },
+  web_search: { providerTool: "webSearch", options: { externalWebAccess: false } },
+}, "wire tools become named SDK tools");
+let rejectedTool = false;
+capturedOptions = undefined;
+try { await dispatch({ ...toolContext, kwargs: { tools: [{ type: "unknown" }] } }); }
+catch (error) { rejectedTool = error instanceof TypeError; }
+assertEq(rejectedTool, true, "unsupported built-in fails explicitly");
+assertEq(capturedOptions, undefined, "unsupported built-in never reaches generation");
+
+capturedOptions = undefined;
+let rejectedMcp = false;
+try { await dispatch({ ...toolContext, kwargs: { tools: [{ type: "mcp", server_label: "s", server_url: "https://example.invalid", require_approval: "always" }] } }); }
+catch (error) { rejectedMcp = error instanceof TypeError; }
+assertEq(rejectedMcp, true, "unqualified MCP approval round-trip is blocked");
+assertEq(capturedOptions, undefined, "MCP never reaches generation");
+
+await anthropicDispatch()({ ...toolContext, provider: "anthropic", model: "claude-test",
+  config: { provider: "anthropic", model: "claude-test" },
+  kwargs: { tools: { lookup: { inputSchema: { type: "object" } } }, tool_choice: "required", parallel_tool_calls: false },
+});
+assertEq(requireCapturedOptions()["toolChoice"], "required", "Anthropic required choice reaches generateText");
+assertDeepEq(requireCapturedOptions()["providerOptions"], { anthropic: { disableParallelToolUse: true } }, "Anthropic parallel=false mapped correctly");
+
 capturedOptions = undefined;
 createOpenAIOptions = undefined;
 process.env["HELICONE_API_KEY"] = "helicone-key";
@@ -315,6 +355,14 @@ const openRouterChatRequest = openRouterRequest?.["chatRequest"] as Record<strin
 assertEq(openRouterChatRequest?.["model"], "deepseek/deepseek-v4-flash", "openrouter dispatch sends mapped model");
 assertEq(openRouterChatRequest?.["maxTokens"], 32, "openrouter dispatch forwards max_tokens");
 assertDeepEq(openRouterChatRequest?.["provider"], { sort: "price" }, "openrouter dispatch forwards provider routing");
+
+await openrouter({
+  provider: "openrouter", model: "deepseek-v4-flash", apiKey: "runtime-key",
+  messages: [{ role: "user", content: "Use tool" }],
+  kwargs: { tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object" } } }] },
+  config: { provider: "openrouter", model: "deepseek-v4-flash" },
+});
+assertDeepEq(openRouterOptions?.["retries"], { strategy: "none" }, "tool requests opt out of SDK retries");
 
 await openrouter({
   provider: "openrouter",

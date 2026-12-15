@@ -1,5 +1,5 @@
 import type { JSONValue, SharedV4ProviderOptions as AiProviderOptions } from "@ai-sdk/provider";
-import type { LanguageModel, ModelMessage, ToolSet } from "ai";
+import type { LanguageModel, ModelMessage } from "ai";
 import {
   getAnthropicApiKey,
   getDeepinfraApiKey,
@@ -15,6 +15,7 @@ import {
   getTogetherApiKey,
 } from "./env.js";
 import { lazyImport } from "./lazy-import.js";
+import { resolveTools, resolveToolChoice, resolveParallelOptions, isToolScoped, validatePolicyChannels, validateOpenRouterPolicy, containsToolPolicy, type NativeFactories } from "./tool-options.js";
 import type { DispatchContext, ProviderDispatchFn, ProviderResult } from "./pipeline.js";
 import type { LLMConfig, LLMUsage, ProviderOptions as LLMixProviderOptions } from "./types.js";
 
@@ -255,14 +256,6 @@ function resolveResponseFormat(kwargs: Record<string, unknown>): ResponseFormatC
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function resolveTools(kwargs: Record<string, unknown>): ToolSet | undefined {
-  const tools = kwargs["tools"];
-  if (tools && typeof tools === "object") {
-    return tools as ToolSet;
-  }
-  return undefined;
 }
 
 function resolveMaxOutputTokens(kwargs: Record<string, unknown>): number | undefined {
@@ -741,8 +734,9 @@ async function generateWithModel(
   ctx: DispatchContext,
   model: LanguageModel,
   providerOptions?: AiProviderOptions,
+  nativeFactories?: NativeFactories,
 ): Promise<ProviderResult> {
-  const { generateText, Output } = await getAi();
+  const { generateText, Output, jsonSchema } = await getAi();
   const { messages, instructions } = splitGenerationMessages(ctx.messages as ModelMessage[]);
   const temperature = typeof ctx.kwargs["temperature"] === "number" ? ctx.kwargs["temperature"] : undefined;
   const seed = typeof ctx.kwargs["seed"] === "number" ? ctx.kwargs["seed"] : undefined;
@@ -764,7 +758,14 @@ async function generateWithModel(
               ...(responseFormat.description !== undefined ? { description: responseFormat.description } : {}),
             })
           : undefined;
-  const tools = resolveTools(ctx.kwargs);
+  validatePolicyChannels(ctx.kwargs);
+  const tools = resolveTools(ctx.kwargs["tools"], schema => jsonSchema(schema as never), nativeFactories);
+  const toolChoice = resolveToolChoice(ctx.kwargs["tool_choice"], tools);
+  if (toolChoice !== undefined && providerOptions?.['openai']?.['allowedTools'] !== undefined) {
+    throw new TypeError("tool_choice conflicts with OpenAI allowedTools provider option");
+  }
+  const effectiveProviderOptions = resolveParallelOptions(ctx.provider, ctx.kwargs["parallel_tool_calls"], providerOptions);
+  const toolScoped = isToolScoped(ctx.kwargs, effectiveProviderOptions, ctx.messages);
   const topP = typeof ctx.kwargs["top_p"] === "number" ? ctx.kwargs["top_p"] : undefined;
   const topK = typeof ctx.kwargs["top_k"] === "number" ? ctx.kwargs["top_k"] : undefined;
   const presencePenalty =
@@ -786,8 +787,10 @@ async function generateWithModel(
     ...(seed !== undefined ? { seed } : {}),
     ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
     ...(output ? { output } : {}),
+    ...(toolScoped ? { maxRetries: 0 } : {}),
     ...(tools ? { tools } : {}),
-    ...(providerOptions ? { providerOptions } : {}),
+    ...(toolChoice !== undefined ? { toolChoice } : {}),
+    ...(effectiveProviderOptions ? { providerOptions: effectiveProviderOptions } : {}),
   });
   return normalizeResult(
     result.text,
@@ -807,7 +810,11 @@ export function openaiDispatch(): ProviderDispatchFn {
       baseURL,
       ...(headers ? { headers } : {}),
     });
-    return generateWithModel(ctx, openai(ctx.model), resolveProviderOptions(ctx.config, "openai"));
+    return generateWithModel(ctx, openai(ctx.model), resolveProviderOptions(ctx.config, "openai"), {
+      web_search: opts => openai.tools.webSearch(opts as never),
+      file_search: opts => openai.tools.fileSearch(opts as never),
+      code_interpreter: opts => openai.tools.codeInterpreter(opts as never),
+    });
   };
 }
 
@@ -845,8 +852,15 @@ export function openrouterDispatch(): ProviderDispatchFn {
       serverURL,
     });
     const model = mapOpenRouterModel(ctx.model);
+    const choice = validateOpenRouterPolicy(ctx.kwargs);
+    if (containsToolPolicy(ctx.config.providerOptions?.openrouter)) throw new TypeError("Unsupported OpenRouter config tool policy; use explicit inputs");
     const chatRequest = buildOpenRouterChatRequest(ctx, model);
-    const result = await openrouter.chat.send({ chatRequest: chatRequest as never }, { serverURL });
+    if (choice !== undefined) chatRequest["toolChoice"] = choice;
+    const toolScoped = isToolScoped(ctx.kwargs, ctx.config.providerOptions, ctx.messages);
+    const result = await openrouter.chat.send({ chatRequest: chatRequest as never }, {
+      serverURL,
+      ...(toolScoped ? { retries: { strategy: "none" as const } } : {}),
+    });
     return normalizeOpenRouterResult(result as OpenRouterChatResult, model);
   };
 }
