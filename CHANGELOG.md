@@ -9,6 +9,12 @@ LLMix uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- TypeScript callers can supply tools, tool choice and parallel settings per
+  call. Tool requests bypass caching, request coalescing and automatic retries
+  so a lost reply does not automatically repeat a tool action.
+
 ## [2.2.0] — 2026-08-16
 
 ### Fixed
