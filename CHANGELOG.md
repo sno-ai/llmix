@@ -9,6 +9,11 @@ LLMix uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The TypeScript test runner now runs each test file separately so a file that
+  calls `process.exit()` cannot silently skip the rest of the suite.
+
 ## [2.2.0] — 2026-08-16
 
 ### Fixed
