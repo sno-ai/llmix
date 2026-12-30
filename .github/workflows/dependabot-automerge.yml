@@ -8,7 +8,6 @@ on:
 permissions: {}
 
 jobs:
-  # fetch-metadata v3.1.0 checks the first commit. Require that to be the only one.
   verify:
     if: |
       github.event.pull_request.commits == 1 &&
@@ -18,30 +17,100 @@ jobs:
       github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     permissions:
-      contents: read
       pull-requests: read
     outputs:
-      update-type: ${{ steps.metadata.outputs.update-type }}
+      verified-sha: ${{ steps.policy.outputs.sha }}
     steps:
       - name: Read verified Dependabot metadata
         id: metadata
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
 
+      - name: Match every update to the single signed event commit
+        id: policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          UPDATES: ${{ steps.metadata.outputs.updated-dependencies-json }}
+        shell: python
+        run: |
+          import json, os, re, subprocess
+
+          def skip(reason):
+              print(f"Manual review required: {reason}")
+              raise SystemExit(0)
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          number = os.environ["PR_NUMBER"]
+          sha = os.environ["HEAD_SHA"]
+          commits = json.loads(subprocess.check_output([
+              "gh", "api", f"repos/{repo}/pulls/{number}/commits?per_page=2"
+          ]))
+          if len(commits) != 1 or commits[0]["sha"] != sha:
+              skip("commit list changed")
+          commit = commits[0]
+          if (commit["author"]["login"] != "dependabot[bot]" or
+                  commit["commit"]["verification"]["verified"] is not True):
+              skip("unverified author or signature")
+
+          # The aggregate update type can omit unknowns. Accept only the simple
+          # Dependabot list format with explicit classifications, never inferred ones.
+          message = commit["commit"]["message"]
+          parts = re.split(r"^(---|\.\.\.)$", message, flags=re.M)
+          if (parts[1::2] != ["---", "..."] or
+                  not parts[2].startswith("\nupdated-dependencies:\n")):
+              skip("missing or ambiguous dependency block")
+          rows = parts[2].splitlines()[2:]
+          items = []
+          for row in rows:
+              if row.startswith("- dependency-name: "):
+                  items.append({})
+                  row = row[2:]
+              elif items and row.startswith("  "):
+                  row = row[2:]
+              else:
+                  skip("unexpected dependency structure")
+              key, _, value = row.partition(": ")
+              if (not re.fullmatch(r"[a-z-]+", key) or key in items[-1] or
+                      not value.strip()):
+                  skip("invalid or duplicate field")
+              items[-1][key] = value
+
+          updates = json.loads(os.environ["UPDATES"] or "[]")
+          if not items or not isinstance(updates, list) or len(items) != len(updates):
+              skip("empty or incomplete classification")
+          for item, update in zip(items, updates):
+              kind = item.get("update-type")
+              if (kind not in ("version-update:semver-patch", "version-update:semver-minor") or
+                      item["dependency-name"] != update["dependencyName"] or
+                      ("dependency-version" in item and item["dependency-version"] != update.get("newVersion")) or
+                      kind != update["updateType"]):
+                  skip("unclassified, disallowed or mismatched dependency")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"sha={sha}", file=output)
+
   enable-auto-merge:
     needs: verify
     if: |
       needs.verify.result == 'success' &&
-      (needs.verify.outputs.update-type == 'version-update:semver-patch' ||
-       needs.verify.outputs.update-type == 'version-update:semver-minor')
+      needs.verify.outputs.verified-sha != '' &&
+      needs.verify.outputs.verified-sha == github.event.pull_request.head.sha
     runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
     steps:
-      # Keep this job free of checkouts, third-party actions and PR code.
-      - name: Enable squash auto-merge for the verified revision
+      # No checkout, third-party actions or PR code in this job.
+      - name: Recheck the live PR and request squash auto-merge
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ needs.verify.outputs.verified-sha }}
+        shell: bash
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$HEAD_SHA" '
+              .state == "open" and .draft == false and .base.ref == "main" and
+              .user.login == "dependabot[bot]" and .head.repo.full_name == $repo and
+              .commits == 1 and .head.sha == $sha' >/dev/null
+          gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD_SHA"
